@@ -1,0 +1,27 @@
+name: Deploy to Hugging Face Spaces
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Push to Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          git config --global user.email "rahulnathani85@gmail.com"
+          git config --global user.name "rahulnathani85"
+          git clone https://rahunathani85:$HF_TOKEN@huggingface.co/spaces/rahunathani85/VakilTrack hf_space
+          cp app.py hf_space/
+          cp requirements.txt hf_space/
+          cd hf_space
+          git add .
+          git diff --cached --quiet || git commit -m "Auto deploy from GitHub"
+          git push
