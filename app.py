@@ -3,7 +3,7 @@ import json
 import requests
 import smtplib
 import gradio as gr
-from datetime import date, datetime, timedelta
+from datetime import date
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
@@ -12,32 +12,17 @@ from groq import Groq
 from twilio.rest import Client as TwilioClient
 
 # ============================================================
-# CONFIGURATION — loaded from Hugging Face Secrets
+# CONFIGURATION — from environment variables
 # ============================================================
-GMAIL_ADDRESS     = os.environ.get("GMAIL_ADDRESS", "")
+GMAIL_ADDRESS      = os.environ.get("GMAIL_ADDRESS", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
-ECOURTS_API_KEY   = os.environ.get("ECOURTS_API_KEY", "")
-GROQ_API_KEY      = os.environ.get("GROQ_API_KEY", "")
-TWILIO_SID        = os.environ.get("TWILIO_SID", "")
-TWILIO_TOKEN      = os.environ.get("TWILIO_TOKEN", "")
-TWILIO_FROM       = "whatsapp:+14155238886"
+ECOURTS_API_KEY    = os.environ.get("ECOURTS_API_KEY", "")
+GROQ_API_KEY       = os.environ.get("GROQ_API_KEY", "")
+TWILIO_SID         = os.environ.get("TWILIO_SID", "")
+TWILIO_TOKEN       = os.environ.get("TWILIO_TOKEN", "")
+TWILIO_FROM        = "whatsapp:+14155238886"
 
 groq_client = Groq(api_key=GROQ_API_KEY)
-
-# ============================================================
-# LOCAL DATABASE
-# ============================================================
-LOCAL_DB = "vakiltrack_db.json"
-
-def load_db():
-    if os.path.exists(LOCAL_DB):
-        with open(LOCAL_DB, 'r') as f:
-            return json.load(f)
-    return {"cases": {}}
-
-def save_db(db):
-    with open(LOCAL_DB, 'w') as f:
-        json.dump(db, f, indent=2)
 
 # ============================================================
 # ECOURTS API
@@ -46,25 +31,27 @@ def fetch_case_from_ecourts(cnr_number):
     url = f"https://webapi.ecourtsindia.com/api/partner/case/{cnr_number}"
     headers = {"Authorization": f"Bearer {ECOURTS_API_KEY}"}
     try:
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=15)
         if response.status_code == 200:
             return response.json()
         return None
-    except:
+    except Exception as e:
+        print(f"eCourts error: {e}")
         return None
 
 def fetch_order_pdf(cnr_number, order_filename):
     url = f"https://webapi.ecourtsindia.com/api/partner/case/{cnr_number}/order/{order_filename}"
     headers = {"Authorization": f"Bearer {ECOURTS_API_KEY}"}
     try:
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=15)
         if response.status_code == 200 and 'pdf' in response.headers.get('content-type', ''):
-            filename = f"order_{cnr_number}.pdf"
+            filename = f"/tmp/order_{cnr_number}.pdf"
             with open(filename, 'wb') as f:
                 f.write(response.content)
             return filename
         return None
-    except:
+    except Exception as e:
+        print(f"PDF error: {e}")
         return None
 
 def upload_pdf_and_get_url(pdf_filename):
@@ -72,14 +59,16 @@ def upload_pdf_and_get_url(pdf_filename):
         with open(pdf_filename, 'rb') as f:
             response = requests.post(
                 'https://tmpfiles.org/api/v1/upload',
-                files={'file': (pdf_filename, f, 'application/pdf')}
+                files={'file': (pdf_filename, f, 'application/pdf')},
+                timeout=15
             )
         if response.status_code == 200:
             data = response.json()
             original_url = data.get('data', {}).get('url', '')
             return original_url.replace('tmpfiles.org/', 'tmpfiles.org/dl/')
         return None
-    except:
+    except Exception as e:
+        print(f"Upload error: {e}")
         return None
 
 # ============================================================
@@ -105,22 +94,19 @@ def generate_summary_with_language(case_data, language="English"):
 # EMAIL
 # ============================================================
 def send_email_with_pdf(to_email, subject, body, pdf_filename=None):
-    msg = MIMEMultipart()
-    msg['From'] = GMAIL_ADDRESS
-    msg['To'] = to_email
-    msg['Subject'] = subject
-    msg.attach(MIMEText(body, 'html'))
-    if pdf_filename:
-        try:
+    try:
+        msg = MIMEMultipart()
+        msg['From'] = GMAIL_ADDRESS
+        msg['To'] = to_email
+        msg['Subject'] = subject
+        msg.attach(MIMEText(body, 'html'))
+        if pdf_filename and os.path.exists(pdf_filename):
             with open(pdf_filename, 'rb') as f:
                 part = MIMEBase('application', 'octet-stream')
                 part.set_payload(f.read())
                 encoders.encode_base64(part)
                 part.add_header('Content-Disposition', 'attachment; filename="CourtOrder_VakilTrack.pdf"')
                 msg.attach(part)
-        except:
-            pass
-    try:
         server = smtplib.SMTP('smtp.gmail.com', 587)
         server.starttls()
         server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
@@ -147,20 +133,21 @@ def send_whatsapp_with_pdf_url(to_number, message, pdf_url=None):
         return False
 
 # ============================================================
-# MAIN VAKILTRACK FUNCTION
+# MAIN FUNCTION
 # ============================================================
 def vakiltrack_full(cnr_number, client_name, client_email,
                     client_whatsapp, language, send_email_flag,
                     send_whatsapp_flag, fetch_orders_flag):
 
     if not cnr_number:
-        return "Enter a CNR number", "", "", ""
+        return "Please enter a CNR number", "", "", ""
 
+    print(f"Fetching case: {cnr_number}")
     raw = fetch_case_from_ecourts(cnr_number.strip())
     if not raw:
-        return "Case not found. Check CNR number.", "", "", ""
+        return "Case not found. Please check the CNR number.", "", "", ""
 
-    case = raw["data"]["courtCaseData"]
+    case         = raw["data"]["courtCaseData"]
     descriptions = raw["data"]["descriptions"]["enumLookup"]
 
     court_name    = descriptions.get("courtCode", {}).get(case.get("cnrCourtCode", ""), case.get("courtName", "Unknown Court"))
@@ -191,13 +178,16 @@ Total Orders: {order_count}
 Recent Hearing History:
 {last_hearings_text}"""
 
+    print("Generating AI summary...")
     ai_summary = generate_summary_with_language(case_data_for_ai, language)
 
     pdf_file = None
     pdf_url  = None
     if fetch_orders_flag and order_count > 0:
+        print("Fetching order PDF...")
         pdf_file = fetch_order_pdf(cnr_number.strip(), f"order-{order_count}.pdf")
         if pdf_file:
+            print("Uploading PDF...")
             pdf_url = upload_pdf_and_get_url(pdf_file)
 
     email_body = f"""<div style="font-family:Arial;max-width:600px;margin:0 auto;padding:20px;border:1px solid #e0e0e0;border-radius:8px;"><div style="background:#1A2E4A;padding:15px;border-radius:6px;margin-bottom:20px;"><h2 style="color:#C9942A;margin:0;">VakilTrack - Court Update</h2></div><p style="color:#333;">Dear <b>{client_name or "Client"}</b>,</p><table style="width:100%;border-collapse:collapse;margin:15px 0;"><tr style="background:#f5f5f5;"><td style="padding:10px;font-weight:bold;color:#1A2E4A;width:130px;">Case</td><td style="padding:10px;">{petitioners} vs {respondents}</td></tr><tr><td style="padding:10px;font-weight:bold;color:#1A2E4A;">Court</td><td style="padding:10px;">{court_name}</td></tr><tr style="background:#f5f5f5;"><td style="padding:10px;font-weight:bold;color:#1A2E4A;">Judge</td><td style="padding:10px;">{judge}</td></tr><tr><td style="padding:10px;font-weight:bold;color:#1A2E4A;">Stage</td><td style="padding:10px;">{stage}</td></tr><tr style="background:#f5f5f5;"><td style="padding:10px;font-weight:bold;color:#1A2E4A;">Next Date</td><td style="padding:10px;color:#1A6E3A;font-weight:bold;">{next_date}</td></tr></table><div style="background:#f9f9f9;border-left:4px solid #1A2E4A;padding:15px;margin:15px 0;"><p style="font-weight:bold;color:#1A2E4A;margin:0 0 8px;">Summary:</p><p style="color:#333;font-size:13px;white-space:pre-line;">{ai_summary}</p></div><p style="color:#888;font-size:12px;margin-top:20px;border-top:1px solid #eee;padding-top:10px;">Sent by VakilTrack - vakiltrack.com</p></div>"""
@@ -219,14 +209,16 @@ _Sent by VakilTrack - vakiltrack.com_"""
     whatsapp_status = "WhatsApp not sent"
 
     if send_email_flag and client_email:
-        send_email_with_pdf(client_email, f"Court Update - {petitioners} vs {respondents} - {next_date}", email_body, pdf_file)
-        email_status = f"Email sent to {client_email}" + (" with PDF" if pdf_file else "")
+        print(f"Sending email to {client_email}...")
+        success = send_email_with_pdf(client_email, f"Court Update - {petitioners} vs {respondents} - {next_date}", email_body, pdf_file)
+        email_status = f"Email sent to {client_email}" + (" with PDF" if pdf_file else "") if success else "Email failed"
 
     if send_whatsapp_flag and client_whatsapp:
-        send_whatsapp_with_pdf_url(client_whatsapp, wa_message, pdf_url)
-        whatsapp_status = f"WhatsApp sent to +91{client_whatsapp}" + (" with PDF" if pdf_url else "")
+        print(f"Sending WhatsApp to {client_whatsapp}...")
+        success = send_whatsapp_with_pdf_url(client_whatsapp, wa_message, pdf_url)
+        whatsapp_status = f"WhatsApp sent to +91{client_whatsapp}" + (" with PDF" if pdf_url else "") if success else "WhatsApp failed"
 
-    case_info = f"""Case fetched!
+    case_info = f"""Case fetched successfully!
 
 {petitioners} VS {respondents}
 Court: {court_name}
@@ -250,8 +242,8 @@ with gr.Blocks(title="VakilTrack") as app:
     with gr.Row():
         with gr.Column():
             gr.Markdown("### Case")
-            cnr_input   = gr.Textbox(label="CNR Number", placeholder="e.g. HCBM010579642025", info="Just enter CNR - everything else auto-fills")
-            language    = gr.Radio(["English", "Marathi", "Gujarati", "Hindi"], label="Summary Language", value="English")
+            cnr_input    = gr.Textbox(label="CNR Number", placeholder="e.g. HCBM010579642025", info="Just enter CNR - everything else auto-fills")
+            language     = gr.Radio(["English", "Marathi", "Gujarati", "Hindi"], label="Summary Language", value="English")
             fetch_orders = gr.Checkbox(label="Fetch latest order copy", value=False)
             gr.Markdown("### Client")
             client_name     = gr.Textbox(label="Client Name", placeholder="e.g. Rahul Nathani")
@@ -270,8 +262,9 @@ with gr.Blocks(title="VakilTrack") as app:
 
     submit_btn.click(
         vakiltrack_full,
-        inputs=[cnr_input, client_name, client_email, client_whatsapp, language, send_email_cb, send_wa_cb, fetch_orders],
+        inputs=[cnr_input, client_name, client_email, client_whatsapp,
+                language, send_email_cb, send_wa_cb, fetch_orders],
         outputs=[case_output, ai_output, email_output, wa_output]
     )
 
-app.launch()
+app.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
